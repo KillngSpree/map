@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org"
+      th:replace="~{layouts/admin :: html(contentInner=~{::div})}">
+<body>
+<div>
+    <!-- Dashboard header (simulated header-actions since we just have contentInner) -->
+    <header class="mb-6 flex justify-between items-center">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">Live Tracking Map</h1>
+            <p class="text-slate-500 text-sm mt-1">Real-time driver positions</p>
+        </div>
+        <div class="flex items-center gap-2">
+            <div class="w-2 h-2 bg-emerald-400 rounded-full animate-pulse"></div>
+            <span class="text-xs text-emerald-600 dark:text-emerald-400 font-medium">Live</span>
+            <span class="text-xs text-slate-400 ml-2">Drivers: <span id="driver-count" th:text="${drivers.size()}">0</span></span>
+        </div>
+    </header>
+
+    <div class="flex gap-4 h-[calc(100vh-12rem)] -m-2">
+        <!-- Driver Sidebar -->
+        <div class="w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl flex flex-col shrink-0 overflow-hidden shadow-sm">
+            <!-- Search & Filter -->
+            <div class="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3">
+                <div class="relative">
+                    <svg class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+                    <input type="text" id="driver-search" placeholder="Search drivers..."
+                        class="w-full pl-9 pr-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                </div>
+                <div class="flex gap-2">
+                    <button data-filter="all" class="filter-btn flex-1 py-1.5 rounded-lg text-xs font-medium transition-all bg-indigo-600 text-white">All</button>
+                    <button data-filter="ONLINE" class="filter-btn flex-1 py-1.5 rounded-lg text-xs font-medium transition-all bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white">Online</button>
+                    <button data-filter="OFFLINE" class="filter-btn flex-1 py-1.5 rounded-lg text-xs font-medium transition-all bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white">Offline</button>
+                </div>
+            </div>
+
+            <!-- Driver List -->
+            <div id="driver-list" class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                <!-- Populated by JS -->
+            </div>
+        </div>
+
+        <!-- Map Container -->
+        <div class="flex-1 relative rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-sm">
+            <div id="map" class="w-full h-full"></div>
+
+            <!-- Route Playback Panel (hidden by default) -->
+            <div id="playback-panel" class="hidden absolute bottom-4 left-1/2 -translate-x-1/2 bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 p-4 w-96 z-[1000]">
+                <div class="flex items-center justify-between mb-3">
+                    <div>
+                        <p class="text-sm font-semibold text-slate-900 dark:text-white" id="playback-driver-name">Route Playback</p>
+                        <p class="text-xs text-slate-500" id="playback-trip-info"></p>
+                    </div>
+                    <button id="close-playback" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200">
+                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+                    </button>
+                </div>
+                <input type="range" id="playback-slider" min="0" max="100" value="0" class="w-full accent-indigo-600 mb-3">
+                <div class="flex items-center gap-2">
+                    <button id="playback-play" class="flex-1 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-medium transition-colors">▶ Play</button>
+                    <button id="playback-reset" class="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-xl text-sm font-medium transition-colors">↺ Reset</button>
+                    <span id="playback-time" class="text-xs text-slate-500 font-mono ml-1"></span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Scripts specifically for this page -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@stomp/stompjs@7.0.0/bundles/stomp.umd.min.js"></script>
+
+    <script th:inline="javascript">
+    (function () {
+        const INITIAL_DRIVERS = /*[[${drivers}]]*/ [];
+        const GEOFENCES       = /*[[${geofences}]]*/ [];
+
+        // ── Map Init ──────────────────────────────────────────────────────────────
+        const map = L.map('map', { zoomControl: false }).setView([14.5995, 120.9842], 12);
+        L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+            attribution: '© OpenStreetMap, © CartoDB',
+            maxZoom: 19,
+        }).addTo(map);
+
+        // ── Marker Icons ──────────────────────────────────────────────────────────
+        function createIcon(status, sos = false) {
+            const colors = { ONLINE: '#10b981', OFFLINE: '#64748b' };
+            const color  = sos ? '#ef4444' : (colors[status] || '#6366f1');
+            const pulse  = (status === 'ONLINE') && !sos;
+
+            return L.divIcon({
+                className: '',
+                iconSize:  [36, 36],
+                iconAnchor:[18, 36],
+                popupAnchor:[0, -36],
+                html: `
+                    <div style="position:relative;width:36px;height:36px;">
+                        ${pulse ? `<div style="position:absolute;inset:0;border-radius:50%;background:${color};opacity:0.3;animation:ping 1.5s cubic-bezier(0,0,0.2,1) infinite;"></div>` : ''}
+                        <div style="width:36px;height:36px;border-radius:50%;background:${color};border:3px solid white;box-shadow:0 4px 12px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">
+                            ${sos ? '<span style="font-size:14px;">🚨</span>' :
+                              status === 'ONLINE'  ? '<span style="font-size:14px;">👤</span>' :
+                                                    '<span style="font-size:14px;">💤</span>'}
+                        </div>
+                    </div>`,
+            });
+        }
+
+        // ── State ─────────────────────────────────────────────────────────────────
+        const markers    = {};   
+        const polylines  = {};   
+        const driverData = {};   
+        let   activeFilter = 'all';
+        let   searchTerm   = '';
+
+        // ── Render Driver List Sidebar ────────────────────────────────────────────
+        function renderDriverList() {
+            const list = document.getElementById('driver-list');
+            list.innerHTML = '';
+            const filteredDrivers = Object.values(driverData).filter(d => {
+                const matchStatus = activeFilter === 'all' || d.status === activeFilter;
+                // Assuming d.user contains the driver's name
+                const driverName = d.user ? d.user.name : 'Unknown';
+                const driverPlate = d.vehiclePlate || '';
+                const matchSearch = !searchTerm ||
+                    driverName.toLowerCase().includes(searchTerm) ||
+                    driverPlate.toLowerCase().includes(searchTerm);
+                return matchStatus && matchSearch;
+            });
+
+            if (!filteredDrivers.length) {
+                list.innerHTML = '<div class="px-4 py-8 text-center text-sm text-slate-400">No drivers match filter</div>';
+                return;
+            }
+
+            filteredDrivers.forEach(d => {
+                const statusColors = { ONLINE:'bg-emerald-400', OFFLINE:'bg-slate-400' };
+                const el = document.createElement('div');
+                el.className = 'flex items-center gap-3 px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors';
+                el.dataset.driverId = d.id;
+                
+                const dName = d.user ? d.user.name : 'Unk';
+                const speed = d.currentSpeed || 0;
+
+                el.innerHTML = `
+                    <div class="relative shrink-0">
+                        <div class="w-9 h-9 rounded-full bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white text-xs font-bold">
+                            ${dName.substring(0,2).toUpperCase()}
+                        </div>
+                        <div class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white dark:border-slate-900 ${statusColors[d.status] || 'bg-slate-400'}"></div>
+                    </div>
+                    <div class="flex-1 min-w-0">
+                        <p class="text-sm font-semibold text-slate-900 dark:text-white truncate">${dName}</p>
+                        <p class="text-xs text-slate-500">${d.vehiclePlate || 'No plate'} · ${Math.round(speed)} km/h</p>
+                    </div>
+                    <div class="text-right shrink-0">
+                        <div class="w-2 h-2 rounded-full mx-auto ${statusColors[d.status] || 'bg-slate-400'} ${d.status !== 'OFFLINE' ? 'animate-pulse' : ''}"></div>
+                        ${d.sosActive ? '<span class="text-xs text-rose-500 font-bold">SOS!</span>' : ''}
+                    </div>
+                `;
+                el.addEventListener('click', () => zoomToDriver(d.id));
+                list.appendChild(el);
+            });
+
+            document.getElementById('driver-count').textContent = filteredDrivers.length;
+        }
+
+        // ── Add / Update Marker ───────────────────────────────────────────────────
+        function upsertMarker(d) {
+            driverData[d.id] = d;
+
+            if(!d.currentLatitude || !d.currentLongitude) {
+                renderDriverList();
+                return;
+            }
+
+            if (markers[d.id]) {
+                markers[d.id].setLatLng([d.currentLatitude, d.currentLongitude]);
+                markers[d.id].setIcon(createIcon(d.status, d.sosActive));
+            } else {
+                const marker = L.marker([d.currentLatitude, d.currentLongitude], { icon: createIcon(d.status, d.sosActive) }).addTo(map);
+                marker.bindPopup('', { maxWidth: 260 });
+                marker.on('click', () => updatePopup(d.id));
+                markers[d.id] = marker;
+            }
+
+            // Update polyline trail (last 20 points)
+            if (!polylines[d.id]) {
+                polylines[d.id] = { line: null, points: [] };
+            }
+            if (d.status !== 'OFFLINE') {
+                polylines[d.id].points.push([d.currentLatitude, d.currentLongitude]);
+                if (polylines[d.id].points.length > 20) {
+                    polylines[d.id].points.shift();
+                }
+                if (polylines[d.id].line) {
+                    polylines[d.id].line.setLatLngs(polylines[d.id].points);
+                } else {
+                    polylines[d.id].line = L.polyline(
+                        polylines[d.id].points,
+                        { color: '#6366f1', weight: 3, opacity: 0.6, dashArray: '6,6' }
+                    ).addTo(map);
+                }
+            }
+
+            renderDriverList();
+        }
+
+        function updatePopup(driverId) {
+            const d = driverData[driverId];
+            if (!d || !markers[driverId]) return;
+            const lastSeen = d.lastSeenAt ? new Date(d.lastSeenAt).toLocaleTimeString() : 'Unknown';
+            const dName = d.user ? d.user.name : 'Unknown';
+            const speed = d.currentSpeed || 0;
+
+            markers[driverId].setPopupContent(`
+                <div style="font-family:Inter,sans-serif;min-width:200px;">
+                    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+                        <div style="width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#6366f1,#a855f7);display:flex;align-items:center;justify-content:center;color:white;font-weight:bold;font-size:12px;">
+                            ${dName.substring(0,2).toUpperCase()}
+                        </div>
+                        <div>
+                            <p style="font-weight:700;font-size:14px;margin:0;">${dName}</p>
+                            <p style="color:#64748b;font-size:11px;margin:0;">${d.vehiclePlate || 'No Plate'} · ${d.vehicleModel || ''}</p>
+                        </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px;">
+                        <div style="background:#f8fafc;padding:8px;border-radius:8px;">
+                            <p style="font-size:10px;color:#94a3b8;margin:0 0 2px;">Speed</p>
+                            <p style="font-weight:700;font-size:16px;margin:0;">${Math.round(speed)} <span style="font-size:10px;font-weight:400;">km/h</span></p>
+                        </div>
+                        <div style="background:#f8fafc;padding:8px;border-radius:8px;">
+                            <p style="font-size:10px;color:#94a3b8;margin:0 0 2px;">Status</p>
+                            <p style="font-weight:600;font-size:12px;margin:0;color:${d.status==='ONLINE'?'#10b981':'#64748b'};">${d.status.toUpperCase()}</p>
+                        </div>
+                    </div>
+                    <div style="font-size:10px;color:#94a3b8;">
+                        <p style="margin:2px 0;">📍 ${Number(d.currentLatitude).toFixed(6)}, ${Number(d.currentLongitude).toFixed(6)}</p>
+                        <p style="margin:2px 0;">🕐 Updated: ${lastSeen}</p>
+                    </div>
+                    ${d.sosActive ? '<div style="margin-top:8px;padding:6px;background:#fef2f2;border-radius:8px;color:#ef4444;font-size:12px;font-weight:700;text-align:center;">🚨 SOS ACTIVE</div>' : ''}
+                </div>
+            `);
+            markers[driverId].openPopup();
+        }
+
+        // ── Zoom to Driver ────────────────────────────────────────────────────────
+        function zoomToDriver(driverId) {
+            const d = driverData[driverId];
+            if (!d || !d.currentLatitude) return;
+            map.flyTo([d.currentLatitude, d.currentLongitude], 16, { duration: 1.2 });
+            updatePopup(driverId);
+        }
+
+        // ── Geofences ─────────────────────────────────────────────────────────────
+        GEOFENCES.forEach(g => {
+            if(g.type === 'CIRCLE') {
+                L.circle([g.centerLatitude, g.centerLongitude], {
+                    radius: g.radius,
+                    color: '#6366f1',
+                    fillColor: '#6366f1',
+                    fillOpacity: 0.08,
+                    weight: 2,
+                    dashArray: '6',
+                }).addTo(map).bindPopup(`<b>${g.name}</b><br>Radius: ${g.radius}m`);
+            }
+        });
+
+        // ── Load Initial Drivers ──────────────────────────────────────────────────
+        INITIAL_DRIVERS.forEach(d => { upsertMarker(d); });
+
+        // ── Filters & Search ──────────────────────────────────────────────────────
+        document.querySelectorAll('.filter-btn').forEach(btn => {
+            btn.addEventListener('click', function () {
+                document.querySelectorAll('.filter-btn').forEach(b => {
+                    b.classList.remove('bg-indigo-600', 'text-white');
+                    b.classList.add('bg-slate-100', 'dark:bg-slate-800', 'text-slate-500');
+                });
+                this.classList.add('bg-indigo-600', 'text-white');
+                this.classList.remove('bg-slate-100', 'dark:bg-slate-800', 'text-slate-500');
+                activeFilter = this.dataset.filter;
+                renderDriverList();
+            });
+        });
+
+        document.getElementById('driver-search').addEventListener('input', function () {
+            searchTerm = this.value.toLowerCase().trim();
+            renderDriverList();
+        });
+
+        // ── CSS ping animation ────────────────────────────────────────────────────
+        const style = document.createElement('style');
+        style.textContent = `@keyframes ping { 0%{transform:scale(1);opacity:0.8} 100%{transform:scale(2.5);opacity:0} }`;
+        document.head.appendChild(style);
+
+        // ── STOMP WebSockets ──────────────────────────────────────────────────────
+        const stompClient = new StompJs.Client({
+            brokerURL: (window.location.protocol === 'https:' ? 'wss://' : 'ws://') + window.location.host + '/ws',
+            reconnectDelay: 5000,
+            heartbeatIncoming: 4000,
+            heartbeatOutgoing: 4000,
+            webSocketFactory: function() {
+                return new SockJS('/ws');
+            }
+        });
+
+        stompClient.onConnect = function (frame) {
+            console.log('Connected to WebSocket');
+            
+            // Listen to location updates
+            stompClient.subscribe('/topic/locations', function (message) {
+                const data = JSON.parse(message.body);
+                console.log('Location Update:', data);
+                // Data mapping is needed because the location message has flat DTO properties
+                // compared to the full Driver entity.
+                // Assuming data matches LocationMessage DTO structure
+                if(driverData[data.driverId]) {
+                    const d = driverData[data.driverId];
+                    d.currentLatitude = data.latitude;
+                    d.currentLongitude = data.longitude;
+                    d.currentSpeed = data.speed;
+                    d.currentHeading = data.heading;
+                    d.lastSeenAt = new Date().toISOString();
+                    if(data.status) d.status = data.status;
+                    upsertMarker(d);
+                } else {
+                    // Refresh page or handle unknown driver logic
+                }
+            });
+
+            // Listen to SOS alerts
+            stompClient.subscribe('/topic/sos', function (message) {
+                const data = JSON.parse(message.body);
+                console.log('SOS Alert:', data);
+                if(driverData[data.driverId]) {
+                    const d = driverData[data.driverId];
+                    d.sosActive = true;
+                    upsertMarker(d);
+                    alert(`🚨 SOS ALERT FROM DRIVER ID: ${data.driverId}`);
+                }
+            });
+        };
+
+        stompClient.activate();
+
+    })();
+    </script>
+</div>
+</body>
+</html>

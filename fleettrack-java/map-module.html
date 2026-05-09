@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Tracking Module</title>
+    
+    <!-- CSS Dependencies -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+        #map { height: 100%; width: 100%; border-radius: 1rem; }
+        @keyframes ping { 0%{transform:scale(1);opacity:0.8} 100%{transform:scale(2.5);opacity:0} }
+        .pulse-animation { animation: ping 1.5s cubic-bezier(0,0,0.2,1) infinite; }
+    </style>
+</head>
+<body class="bg-slate-50 p-4 h-screen">
+
+    <div class="flex gap-4 h-full">
+        <!-- Sidebar -->
+        <div class="w-80 bg-white border border-slate-200 rounded-2xl flex flex-col shrink-0 overflow-hidden shadow-sm">
+            <div class="p-4 border-b border-slate-100 space-y-3">
+                <h1 class="text-xl font-bold text-slate-900">Live Tracking</h1>
+                <div class="relative">
+                    <input type="text" id="driver-search" placeholder="Search drivers..."
+                        class="w-full pl-4 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                </div>
+                <div class="flex gap-2">
+                    <button data-filter="all" class="filter-btn flex-1 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 text-white">All</button>
+                    <button data-filter="ONLINE" class="filter-btn flex-1 py-1.5 rounded-lg text-xs font-medium bg-slate-100 text-slate-500 hover:text-slate-900">Online</button>
+                    <button data-filter="OFFLINE" class="filter-btn flex-1 py-1.5 rounded-lg text-xs font-medium bg-slate-100 text-slate-500 hover:text-slate-900">Offline</button>
+                </div>
+            </div>
+
+            <div id="driver-list" class="flex-1 overflow-y-auto divide-y divide-slate-50">
+                <div class="p-8 text-center text-slate-400 text-sm">Loading drivers...</div>
+            </div>
+            
+            <div class="p-3 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                    <div id="conn-indicator" class="w-2 h-2 rounded-full bg-slate-300"></div>
+                    <span id="conn-status" class="text-[10px] uppercase font-bold text-slate-400">Connecting...</span>
+                </div>
+                <span class="text-[10px] text-slate-400">ID: <span id="driver-count">0</span></span>
+            </div>
+        </div>
+
+        <!-- Map -->
+        <div class="flex-1 relative bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
+            <div id="map"></div>
+        </div>
+    </div>
+
+    <!-- JS Dependencies -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@stomp/stompjs@7.0.0/bundles/stomp.umd.min.js"></script>
+
+    <script>
+        // CONFIGURATION - Change this to your Java backend URL
+        const API_BASE_URL = 'http://localhost:8080';
+        const WS_URL = API_BASE_URL + '/ws';
+
+        (function () {
+            const map = L.map('map', { zoomControl: false }).setView([14.5995, 120.9842], 12);
+            L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+                attribution: '© OpenStreetMap',
+                maxZoom: 19,
+            }).addTo(map);
+
+            const markers = {};
+            const polylines = {};
+            const driverData = {};
+            let activeFilter = 'all';
+            let searchTerm = '';
+
+            function createIcon(status, sos = false) {
+                const colors = { ONLINE: '#10b981', OFFLINE: '#64748b' };
+                const color = sos ? '#ef4444' : (colors[status] || '#6366f1');
+                const pulse = (status === 'ONLINE') && !sos;
+
+                return L.divIcon({
+                    className: '',
+                    iconSize: [36, 36],
+                    iconAnchor: [18, 36],
+                    popupAnchor: [0, -36],
+                    html: `
+                        <div style="position:relative;width:36px;height:36px;">
+                            ${pulse ? `<div class="pulse-animation" style="position:absolute;inset:0;border-radius:50%;background:${color};opacity:0.3;"></div>` : ''}
+                            <div style="width:36px;height:36px;border-radius:50%;background:${color};border:3px solid white;box-shadow:0 4px 12px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;">
+                                ${sos ? '🚨' : status === 'ONLINE' ? '👤' : '💤'}
+                            </div>
+                        </div>`,
+                });
+            }
+
+            function renderDriverList() {
+                const list = document.getElementById('driver-list');
+                list.innerHTML = '';
+                const filtered = Object.values(driverData).filter(d => {
+                    const matchStatus = activeFilter === 'all' || d.status === activeFilter;
+                    const name = d.user?.name || 'Unknown';
+                    const matchSearch = !searchTerm || name.toLowerCase().includes(searchTerm) || (d.vehiclePlate || '').toLowerCase().includes(searchTerm);
+                    return matchStatus && matchSearch;
+                });
+
+                if (filtered.length === 0) {
+                    list.innerHTML = '<div class="p-8 text-center text-slate-400 text-sm">No drivers found</div>';
+                    return;
+                }
+
+                filtered.forEach(d => {
+                    const name = d.user?.name || 'Unknown';
+                    const speed = Math.round(d.currentSpeed || 0);
+                    const statusColor = d.status === 'ONLINE' ? 'bg-emerald-500' : 'bg-slate-400';
+                    
+                    const el = document.createElement('div');
+                    el.className = 'flex items-center gap-3 px-4 py-3 hover:bg-slate-50 cursor-pointer transition-colors';
+                    el.innerHTML = `
+                        <div class="relative">
+                            <div class="w-10 h-10 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-700 font-bold text-xs">
+                                ${name.substring(0, 2).toUpperCase()}
+                            </div>
+                            <div class="absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-white ${statusColor}"></div>
+                        </div>
+                        <div class="flex-1 min-w-0">
+                            <p class="text-sm font-semibold text-slate-900 truncate">${name}</p>
+                            <p class="text-[10px] text-slate-500">${d.vehiclePlate || 'N/A'} • ${speed} km/h</p>
+                        </div>
+                        ${d.sosActive ? '<span class="text-[10px] font-bold text-rose-500 animate-pulse">SOS</span>' : ''}
+                    `;
+                    el.onclick = () => {
+                        if (d.currentLatitude) {
+                            map.flyTo([d.currentLatitude, d.currentLongitude], 15);
+                            markers[d.id]?.openPopup();
+                        }
+                    };
+                    list.appendChild(el);
+                });
+                document.getElementById('driver-count').innerText = filtered.length;
+            }
+
+            function updateMarker(d) {
+                driverData[d.id] = d;
+                if (!d.currentLatitude) return;
+
+                if (markers[d.id]) {
+                    markers[d.id].setLatLng([d.currentLatitude, d.currentLongitude]);
+                    markers[d.id].setIcon(createIcon(d.status, d.sosActive));
+                } else {
+                    const m = L.marker([d.currentLatitude, d.currentLongitude], { icon: createIcon(d.status, d.sosActive) }).addTo(map);
+                    m.bindPopup(`<div class="text-sm font-bold">${d.user?.name || 'Driver'}</div><div class="text-xs text-slate-500">${d.vehiclePlate || ''}</div>`);
+                    markers[d.id] = m;
+                }
+                renderDriverList();
+            }
+
+            // Fetch Initial Data
+            async function init() {
+                try {
+                    const [driversResp, geofencesResp] = await Promise.all([
+                        fetch(`${API_BASE_URL}/api/drivers`),
+                        fetch(`${API_BASE_URL}/api/geofences`)
+                    ]);
+                    
+                    const drivers = await driversResp.json();
+                    const geofences = await geofencesResp.json();
+
+                    drivers.forEach(d => updateMarker(d));
+                    
+                    geofences.forEach(g => {
+                        if (g.centerLatitude) {
+                            L.circle([g.centerLatitude, g.centerLongitude], {
+                                radius: g.radius,
+                                color: '#6366f1',
+                                fillOpacity: 0.1,
+                                weight: 1
+                            }).addTo(map).bindPopup(g.name);
+                        }
+                    });
+                    
+                    renderDriverList();
+                    connectWS();
+                } catch (e) {
+                    console.error("Failed to load initial data", e);
+                    document.getElementById('driver-list').innerHTML = '<div class="p-8 text-center text-rose-500 text-sm">Connection Error</div>';
+                }
+            }
+
+            // WebSocket Connection
+            function connectWS() {
+                const stompClient = new StompJs.Client({
+                    webSocketFactory: () => new SockJS(WS_URL),
+                    reconnectDelay: 5000,
+                    onConnect: () => {
+                        document.getElementById('conn-indicator').className = 'w-2 h-2 rounded-full bg-emerald-500';
+                        document.getElementById('conn-status').innerText = 'Online';
+                        document.getElementById('conn-status').className = 'text-[10px] uppercase font-bold text-emerald-500';
+
+                        stompClient.subscribe('/topic/locations', (msg) => {
+                            const update = JSON.parse(msg.body);
+                            if (driverData[update.driverId]) {
+                                const d = driverData[update.driverId];
+                                d.currentLatitude = update.latitude;
+                                d.currentLongitude = update.longitude;
+                                d.currentSpeed = update.speed;
+                                if(update.status) d.status = update.status;
+                                updateMarker(d);
+                            }
+                        });
+
+                        stompClient.subscribe('/topic/sos', (msg) => {
+                            const alert = JSON.parse(msg.body);
+                            if (driverData[alert.driverId]) {
+                                driverData[alert.driverId].sosActive = true;
+                                updateMarker(driverData[alert.driverId]);
+                            }
+                        });
+                    },
+                    onDisconnect: () => {
+                        document.getElementById('conn-indicator').className = 'w-2 h-2 rounded-full bg-slate-300';
+                        document.getElementById('conn-status').innerText = 'Offline';
+                        document.getElementById('conn-status').className = 'text-[10px] uppercase font-bold text-slate-400';
+                    }
+                });
+                stompClient.activate();
+            }
+
+            // Filters
+            document.querySelectorAll('.filter-btn').forEach(btn => {
+                btn.onclick = function() {
+                    document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('bg-indigo-600', 'text-white'));
+                    this.classList.add('bg-indigo-600', 'text-white');
+                    activeFilter = this.dataset.filter;
+                    renderDriverList();
+                };
+            });
+
+            document.getElementById('driver-search').oninput = function() {
+                searchTerm = this.value.toLowerCase();
+                renderDriverList();
+            };
+
+            init();
+        })();
+    </script>
+</body>
+</html>
